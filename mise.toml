@@ -1,0 +1,97 @@
+[tools]
+zig = "0.16.0"
+
+[tasks.build]
+description = "Build and install the current local Herdr build"
+dir = "{{config_root}}"
+run = [
+    'cargo clean',
+'''
+#!/usr/bin/env python3
+from pathlib import Path
+import re
+import subprocess
+import tomllib
+
+manifest = Path("Cargo.toml")
+text = manifest.read_text()
+base = tomllib.loads(text)["package"]["version"].split("+", 1)[0]
+commit = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], text=True).strip()
+version = f"{base}-local.g{commit}"
+updated, count = re.subn(r'(?ms)(^\[package\]\s*\n(?:(?!^\[).)*?^version\s*=\s*)"[^"]*"', lambda m: m[1] + f'"{version}"', text)
+if count != 1:
+    raise SystemExit("Expected exactly one package version in Cargo.toml")
+manifest.write_text(updated)
+print(f"Installing herdr-app {version}", flush=True)
+''',
+'''
+#!/bin/bash
+set -euo pipefail
+
+[[ $(uname -s) == Darwin ]] || { echo 'This installer requires macOS.' >&2; exit 1; }
+cargo build --release
+
+app="$HOME/Applications/Herdr.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$HOME/.local/bin"
+# Replace atomically so installing does not interrupt a running Herdr.
+cp target/release/herdr-app "$app/Contents/MacOS/Herdr.new"
+mv -f "$app/Contents/MacOS/Herdr.new" "$app/Contents/MacOS/Herdr"
+chmod +x "$app/Contents/MacOS/Herdr"
+cp assets/icons/Herdr.icns "$app/Contents/Resources/Herdr.icns"
+
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+    <key>CFBundleExecutable</key><string>Herdr</string>
+    <key>CFBundleIdentifier</key><string>dev.herdr.app</string>
+    <key>CFBundleName</key><string>Herdr</string>
+    <key>CFBundleDisplayName</key><string>Herdr</string>
+    <key>CFBundleIconFile</key><string>Herdr</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.0.1</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>NSMicrophoneUsageDescription</key><string>Terminal programs running in Herdr can use the microphone, for example for voice input.</string>
+    <key>NSCameraUsageDescription</key><string>Terminal programs running in Herdr can use the camera.</string>
+    <key>NSAppleEventsUsageDescription</key><string>Terminal programs running in Herdr can use AppleScript to control other apps.</string>
+    <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>LSEnvironment</key><dict/></dict></plist>
+PLIST
+# Finder does not inherit a login shell's PATH; hc must still be discoverable.
+/usr/libexec/PlistBuddy -c "Add :LSEnvironment:PATH string $HOME/.local/bin:/opt/homebrew/bin:$PATH" "$app/Contents/Info.plist"
+xattr -cr "$app"
+codesign --force --sign - "$app"
+ln -sfn "$app/Contents/MacOS/Herdr" "$HOME/.local/bin/herdr-app"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
+echo "Installed $app. Quit and reopen Herdr to use the new build."
+''',
+    'git restore -- Cargo.lock Cargo.toml'
+]
+
+[tasks."sync:upstream"]
+description = "Rebase the fork's default branch onto upstream and push."
+dir = "{{config_root}}"
+env.UPSTREAM = "https://github.com/herdrdev/herdr-app.git"
+run = '''#!/usr/bin/env bash
+set -euo pipefail
+
+before=$(git rev-parse -q --verify refs/stash || true)
+git stash push --include-untracked -m "before syncing upstream"
+after=$(git rev-parse -q --verify refs/stash || true)
+stashed=false
+[[ "$after" != "$before" ]] && stashed=true
+
+git remote get-url upstream >/dev/null 2>&1 || git remote add upstream {{env.UPSTREAM}}
+git fetch origin
+git fetch upstream
+git remote set-head origin --auto
+git remote set-head upstream --auto
+origin_default=$(git symbolic-ref --short refs/remotes/origin/HEAD)
+branch=${origin_default#origin/}
+upstream_default=$(git symbolic-ref --short refs/remotes/upstream/HEAD)
+git switch "$branch"
+git rebase "$upstream_default"
+git push --force-with-lease origin "$branch"
+if $stashed; then git stash pop; fi
+'''
